@@ -13,7 +13,8 @@ const CONFIG = {
   wobbleAmp: 70,               // extra wavy sideways motion (px/sec)
   speedPerLevel: 0.14,         // +14% speed each level
   maxSpeedMult: 3,             // speed cap
-  homingStrength: 0.5,         // how strongly they drift to the bed near the bottom
+  homingStrength: 2.5,         // how strongly they home in on the bed (it stays in the center)
+  biteDepth: 85,               // how far down the bed (design px) a mosquito must reach to bite
   spawnIntervalStart: 1.6,     // seconds between spawns at level 1
   spawnIntervalMin: 0.45,      // fastest spawn rate
   spawnIntervalDrop: 0.1,      // spawn interval shrinks this much per level
@@ -24,10 +25,11 @@ const CONFIG = {
   // --- Shooting & bed ---
   bulletSpeed: 1100,           // px/sec
   fireCooldown: 0.14,          // seconds between shots
-  bedFollow: 12,               // higher = bed follows the mouse faster
+  armFollow: 30,               // higher = the arm swings to the crosshair faster
+  maxArmAngle: 1.5,            // how far the arm can swing left/right (radians, 1.57 = flat)
   bedBottomMargin: 6,          // px gap under the bed
-  bedMinScale: 0.62,           // bed size on small screens
-  bedMaxScale: 1.15,           // bed size on big screens
+  bedMinScale: 0.8,            // bed size on small screens
+  bedMaxScale: 1.35,           // bed size on big screens
 
   // --- Audio ---
   musicVolume: 0.35,
@@ -35,6 +37,8 @@ const CONFIG = {
   bpm: 150,
   voiceClip: 'clip.mp3',      // voice line played when a mosquito is shot (0.7s-1s clip)
   voiceVolume: 1,
+  biteClip: 'bite.mp3',        // played when a mosquito hits the character (2s clip)
+  biteVolume: 1,
 
   // --- Colors ---
   colors: {
@@ -203,31 +207,47 @@ const Sound = (() => {
    Voice clip — the short mp3 line played whenever a mosquito is killed
    ===================================================================== */
 const Voice = (() => {
-  const a = new Audio(CONFIG.voiceClip);
-  a.preload = 'auto'; a.volume = CONFIG.voiceVolume;
-  let wasPlaying = false;
+  // One small controller per mp3 clip
+  function makeClip(src, volume) {
+    const a = new Audio(src);
+    a.preload = 'auto'; a.volume = volume;
+    let wasPlaying = false, failed = false;
+    a.addEventListener('error', () => { failed = true; });
+    return {
+      // Unlock playback inside the first click (needed on phones / Safari)
+      prime() {
+        a.muted = true;
+        const p = a.play();
+        const done = () => { a.pause(); a.currentTime = 0; a.muted = false; };
+        if (p && p.then) p.then(done).catch(() => { a.muted = false; }); else done();
+      },
+      // returns false only if the file could not be loaded (so a fallback beep can play)
+      play() {
+        if (failed) return false;
+        if (Sound.isMuted()) return true;
+        try { a.currentTime = 0; const p = a.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+        return true;
+      },
+      pause()  { wasPlaying = !a.paused && !a.ended; a.pause(); },
+      resume() { if (wasPlaying && !Sound.isMuted()) { const p = a.play(); if (p && p.catch) p.catch(() => {}); } wasPlaying = false; },
+      stop()   { a.pause(); try { a.currentTime = 0; } catch (e) {} }
+    };
+  }
+  const kill = makeClip(CONFIG.voiceClip, CONFIG.voiceVolume);   // when you shoot a mosquito
+  const bite = makeClip(CONFIG.biteClip, CONFIG.biteVolume);     // when a mosquito hits the character
   return {
-    // Unlock playback inside the first click (needed on phones / Safari)
-    prime() {
-      a.muted = true;
-      const p = a.play();
-      const done = () => { a.pause(); a.currentTime = 0; a.muted = false; };
-      if (p && p.then) p.then(done).catch(() => { a.muted = false; }); else done();
-    },
-    play() {
-      if (Sound.isMuted()) return;
-      try { a.currentTime = 0; const p = a.play(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
-    },
-    pause()  { wasPlaying = !a.paused && !a.ended; a.pause(); },
-    resume() { if (wasPlaying && !Sound.isMuted()) { const p = a.play(); if (p && p.catch) p.catch(() => {}); } wasPlaying = false; },
-    stop()   { a.pause(); a.currentTime = 0; }
+    kill, bite,
+    primeAll()  { kill.prime(); bite.prime(); },
+    pauseAll()  { kill.pause(); bite.pause(); },
+    resumeAll() { kill.resume(); bite.resume(); },
+    stopAll()   { kill.stop(); bite.stop(); }
   };
 })();
 
 /* =====================================================================
    DOM references & SVG snippets
    ===================================================================== */
-const game = $('game'), bed = $('bed'), bedInner = $('bedInner'), gun = $('gun');
+const game = $('game'), bed = $('bed'), bedInner = $('bedInner'), arm = $('arm');
 const aim = $('aim'), crosshair = $('crosshair'), hurtEl = $('hurt');
 const mosqLayer = $('mosqLayer'), bulletLayer = $('bulletLayer'), fxLayer = $('fxLayer');
 const scoreNum = $('scoreNum'), heartsEl = $('hearts'), levelEl = $('level');
@@ -235,8 +255,9 @@ const pauseBtn = $('pauseBtn'), muteBtn = $('muteBtn');
 const startOverlay = $('startOverlay'), overOverlay = $('overOverlay');
 const headImg = $('headImg'), headFace = $('headFace');
 
-const BED_W = 300, BED_H = 130;     // bed design size (px) before scaling
-const GUN_PIVOT_Y = 48, GUN_LEN = 44;
+const BED_W = 360, BED_H = 210;     // bed design size (px) before scaling
+const ARM_PIVOT = { x: 120, y: 138 }; // shoulder position inside the bed drawing
+const ARM_LEN = 64;                   // shoulder -> gun muzzle (design px)
 
 const HEART_SVG = '<svg viewBox="0 0 24 22"><path d="M12 20.5C4 14.5 1.5 10.8 1.5 7.4 1.5 4.3 3.9 2 6.8 2c2 0 3.9 1.1 5.2 3C13.3 3.1 15.200 2 17.200 2c2.900 0 5.300 2.300 5.300 5.400 0 3.400-2.500 7.100-10.500 13.100z"/></svg>';
 const PAUSE_ICON = '<svg viewBox="0 0 24 24"><rect x="5" y="4" width="5" height="16" rx="1.5"/><rect x="14" y="4" width="5" height="16" rx="1.5"/></svg>';
@@ -279,17 +300,15 @@ try { best = parseInt(localStorage.getItem(CONFIG.storageKey), 10) || 0; } catch
    ===================================================================== */
 function layout() {
   W = window.innerWidth; H = window.innerHeight;
-  bedScale = clamp(W / 900, CONFIG.bedMinScale, CONFIG.bedMaxScale);
+  bedScale = clamp(W / 480, CONFIG.bedMinScale, CONFIG.bedMaxScale);
   bedW = BED_W * bedScale; bedH = BED_H * bedScale;
   bedTopY = H - bedH - CONFIG.bedBottomMargin;
-  aim.style.height = bedTopY + 'px';
-  bedX = clamp(bedX, bedW / 2, W - bedW / 2);
+  bedX = W / 2;                      // the bed never moves sideways
 }
 
 function setPointer(x, y) {
   mouse.x = x; mouse.y = y;
   crosshair.style.transform = `translate(${x}px, ${y}px)`;
-  aim.style.transform = `translateX(${x - 1}px)`;
 }
 
 window.addEventListener('resize', layout);
@@ -297,6 +316,7 @@ window.addEventListener('pointermove', e => setPointer(e.clientX, e.clientY));
 game.addEventListener('pointerdown', e => {
   setPointer(e.clientX, e.clientY);
   if (e.pointerType === 'mouse' && e.button !== 0) return;
+  gunAngle = aimTarget();           // snap the arm to the tap, then fire
   shoot();
 });
 window.addEventListener('contextmenu', e => e.preventDefault());
@@ -374,36 +394,47 @@ function toast(text) {
 }
 
 /* =====================================================================
-   Bed, gun & shooting
+   Bed (fixed in the center), swinging arm & shooting
    ===================================================================== */
-function updateBed(dt) {
-  const half = bedW / 2;
-  bedX += (clamp(mouse.x, half, W - half) - bedX) * (1 - Math.exp(-CONFIG.bedFollow * dt));
+// Shoulder position in screen pixels
+function armPivot() {
+  return { x: bedX - bedW / 2 + ARM_PIVOT.x * bedScale, y: bedTopY + ARM_PIVOT.y * bedScale };
+}
+// Angle (radians, 0 = straight up) from the shoulder to the crosshair
+function aimTarget() {
+  const p = armPivot();
+  return clamp(Math.atan2(mouse.x - p.x, p.y - mouse.y), -CONFIG.maxArmAngle, CONFIG.maxArmAngle);
+}
 
-  // Aim the gun from its pivot toward the crosshair
-  const py = bedTopY + GUN_PIVOT_Y * bedScale;
-  const target = clamp(Math.atan2(mouse.x - bedX, py - mouse.y), -1.35, 1.35);
-  gunAngle += (target - gunAngle) * (1 - Math.exp(-25 * dt));
+function updateBed(dt) {
+  bedX = W / 2;                                         // bed stays in the exact center
+  gunAngle += (aimTarget() - gunAngle) * (1 - Math.exp(-CONFIG.armFollow * dt));
   recoil = Math.max(0, recoil - 40 * dt);
 
   bed.style.transform = `translate3d(${bedX - bedW / 2}px, ${bedTopY}px, 0) scale(${bedScale})`;
-  gun.style.transform = `rotate(${gunAngle}rad) translateY(${recoil}px)`;
+  arm.style.transform = `rotate(${gunAngle}rad) translateY(${recoil}px)`;   // the right arm swings left/right
+
+  // Dashed aim line: from the gun muzzle toward the crosshair
+  const p = armPivot(), L = ARM_LEN * bedScale;
+  const mx = p.x + Math.sin(gunAngle) * L, my = p.y - Math.cos(gunAngle) * L;
+  aim.style.height = Math.max(0, Math.hypot(mouse.x - p.x, mouse.y - p.y) - L) + 'px';
+  aim.style.transform = `translate(${mx}px, ${my}px) rotate(${gunAngle + Math.PI}rad)`;
 }
 
 function shoot() {
   if (state.mode !== 'playing' || state.cooldown > 0) return;
   state.cooldown = CONFIG.fireCooldown;
 
-  const py = bedTopY + GUN_PIVOT_Y * bedScale;
+  const p = armPivot();
   const dx = Math.sin(gunAngle), dy = -Math.cos(gunAngle);
-  const mx = bedX + dx * GUN_LEN * bedScale, my = py + dy * GUN_LEN * bedScale;
+  const mx = p.x + dx * ARM_LEN * bedScale, my = p.y + dy * ARM_LEN * bedScale;
 
   const el = document.createElement('div'); el.className = 'bullet';
   bulletLayer.appendChild(el);
   bullets.push({ x: mx, y: my, dx, dy, ang: gunAngle, el });
 
   muzzleFlash(mx, my);
-  recoil = 5;
+  recoil = 6;
   Sound.shoot();
 }
 
@@ -422,14 +453,15 @@ function spawnMosquito() {
     el, x: rand(half + 10, W - half - 10), y: -half - 10,
     vx: 0, vxT: 0, turn: 0, rot: 0,
     t: rand(0, 10), phase: rand(0, Math.PI * 2), freq: rand(2, 3.6),
-    spd: rand(0.85, 1.2), vy: CONFIG.baseFallSpeed * rand(0.85, 1.2)
+    spd: rand(0.85, 1.2), vy: CONFIG.baseFallSpeed * rand(0.85, 1.2),
+    aimOff: rand(-0.22, 0.22)           // where on the bed it will land (fraction of bed width)
   };
   mosqLayer.appendChild(el); mosquitoes.push(m);
 }
 
 function updateMosquitoes(dt) {
   const half = CONFIG.mosquitoSize / 2, mult = speedMult();
-  const biteY = bedTopY + 38 * bedScale;
+  const biteY = bedTopY + CONFIG.biteDepth * bedScale;
   const homeStart = H * 0.4;
 
   for (let i = mosquitoes.length - 1; i >= 0; i--) {
@@ -441,14 +473,13 @@ function updateMosquitoes(dt) {
     if (m.turn <= 0) { m.turn = rand(0.4, 1.3); m.vxT = rand(-1, 1) * CONFIG.horizontalSpeed * mult * m.spd; }
     m.vx += (m.vxT - m.vx) * (1 - Math.exp(-3 * dt));
 
-    // Wavy motion on top of the zig-zag
-    m.x += (m.vx + Math.cos(m.t * m.freq + m.phase) * CONFIG.wobbleAmp * mult * m.spd) * dt;
+    // Near the bottom the zig-zag calms down and the mosquito homes in on the centered bed
+    const prog = clamp((m.y - homeStart) / (biteY - homeStart), 0, 1);
+    const calm = 1 - 0.85 * prog;
+    m.x += (m.vx + Math.cos(m.t * m.freq + m.phase) * CONFIG.wobbleAmp * mult * m.spd) * calm * dt;
     const vyNow = m.vy * mult;
     m.y += (vyNow + Math.sin(m.t * m.freq * 1.7 + m.phase) * 18) * dt;
-
-    // Near the bottom they drift toward the bed
-    const prog = clamp((m.y - homeStart) / (biteY - homeStart), 0, 1);
-    m.x += (bedX - m.x) * CONFIG.homingStrength * prog * prog * dt;
+    m.x += (bedX + m.aimOff * bedW - m.x) * CONFIG.homingStrength * prog * dt;
 
     // Bounce off the screen edges
     if (m.x < half) { m.x = half; m.vx = Math.abs(m.vx); m.vxT = Math.abs(m.vxT); }
@@ -459,7 +490,8 @@ function updateMosquitoes(dt) {
     m.rot += (tgt - m.rot) * (1 - Math.exp(-8 * dt));
     m.el.style.transform = `translate3d(${m.x - half}px, ${m.y - half}px, 0) rotate(${m.rot}deg)`;
 
-    if (m.y >= biteY) bite(i);
+    // Collision with the character/bed (the second check is just a safety net)
+    if ((m.y >= biteY && Math.abs(m.x - bedX) < bedW * 0.5) || m.y > H + 40) bite(i);
   }
 }
 
@@ -467,7 +499,7 @@ function killMosquito(j) {
   const m = mosquitoes.splice(j, 1)[0];
   m.el.remove();
   splat(m.x, m.y, false);
-  Sound.hit(); Voice.play();
+  Sound.hit(); Voice.kill.play();
   state.score++; setScore(state.score);
 
   const lvl = Math.floor(state.score / CONFIG.killsPerLevel);
@@ -487,7 +519,7 @@ function bite(i) {
   state.lives--; updateHearts();
   retrigger(bedInner, 'shake'); retrigger(hurtEl, 'on');
   setFace('hurt'); hurtT = 0.5;
-  Sound.hurt();
+  if (!Voice.bite.play()) Sound.hurt();      // bite.mp3 plays here (beep only if the file is missing)
   if (state.lives <= 0) gameOver();
 }
 
@@ -553,7 +585,8 @@ function resetGame() {
 }
 
 function startGame() {
-  Voice.prime();
+  Voice.stopAll();
+  Voice.primeAll();
   Sound.init();                       // audio may only start after a user gesture
   resetGame();
   startOverlay.classList.remove('show'); overOverlay.classList.remove('show');
@@ -565,7 +598,7 @@ function startGame() {
 
 function gameOver() {
   setMode('over');
-  Sound.stopMusic(); Sound.gameOver(); Voice.stop();
+  Sound.stopMusic(); Sound.gameOver(); Voice.kill.stop();   // the bite clip is allowed to finish
   setFace('dead');
   const isNew = state.score > best;
   if (isNew) { best = state.score; try { localStorage.setItem(CONFIG.storageKey, String(best)); } catch (e) {} }
@@ -578,10 +611,10 @@ function gameOver() {
 function togglePause() {
   if (state.mode === 'playing') {
     setMode('paused'); game.classList.add('paused');
-    pauseBtn.innerHTML = PLAY_ICON; Sound.pause(); Voice.pause();
+    pauseBtn.innerHTML = PLAY_ICON; Sound.pause(); Voice.pauseAll();
   } else if (state.mode === 'paused') {
     setMode('playing'); game.classList.remove('paused');
-    pauseBtn.innerHTML = PAUSE_ICON; Sound.resume(); Voice.resume();
+    pauseBtn.innerHTML = PAUSE_ICON; Sound.resume(); Voice.resumeAll();
   }
 }
 
